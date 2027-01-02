@@ -19,17 +19,18 @@
 #define X20_RX_PIN        1       // Hardware-RX Serial1 <- X20 Lite-Schacht Pin 5 (Multi-TX)
 #define TU2_PPM_PIN       2       // Hardware-Timer PPM-Ausgang -> Jeti TU2 PPM-Eingang
 
-// Polarität & PPM-Parameter
-#define MULTI_RX_INVERTED false   // Ermittelt aus Log: false liefert 0x55 & RC=1 am Lite-Pin 5
+// Polarität, Timeout & PPM-Parameter
+#define MULTI_RX_INVERTED false   // false liefert 0x55 & RC=1 am Lite-Pin 5
+#define SENSOR_TIMEOUT_MS 2000    // Nach 2 Sek. ohne Daten gilt ein Sensor als abwesend
 #define PPM_CHANNELS      16
 #define PPM_PULSE_US      300     // Trennpuls-Länge in µs
 #define PPM_FRAME_US      38000   // Gesamte Frame-Länge in µs (38 ms für 16 Kanäle)
-#define PPM_INVERTED      false   // false = Idle HIGH, Puls LOW (Standard Jeti TU2); bei Bedarf true
+#define PPM_INVERTED      false   // false = Idle HIGH, Puls LOW (Standard Jeti TU2)
 
 // FrSky S.Port AppIDs für ETHOS
 #define APPID_VFAS          0x0210  // Spannung (0.01 V)
 #define APPID_CURR          0x0200  // Strom (0.1 A)
-#define APPID_CAPACITY      0x0B30  // Verbrauchte Kapazität (1 mAh -> ETHOS C1 / mAh)
+//#define APPID_CAPACITY      0x0B30  // Verbrauchte Kapazität (1 mAh -> ETHOS C1 / mAh)
 #define APPID_ALT           0x0100  // Höhe (0.01 m / cm)
 #define APPID_VSPD          0x0110  // Vario (0.01 m/s)
 #define APPID_T1            0x0400  // Temperatur 1 (1 °C)
@@ -40,6 +41,7 @@
 #define APPID_GSPD          0x0830  // GPS Speed (0.001 Knoten)
 #define APPID_GPS_COURS     0x0840  // GPS Kurs (0.01 Grad)
 #define APPID_RSSI          0xF101  // RSSI Heartbeat
+#define APPID_A3            0x0900  // Zusatzspannung 2 / Volt 4 (0.01 V -> erscheint in ETHOS als A3)
 
 enum JetiKey : uint8_t {
   KEY_NONE  = 0xF0,
@@ -120,10 +122,12 @@ volatile int32_t sharedRpm      = 0;
 volatile uint32_t sharedGpsLat  = 0;
 volatile uint32_t sharedGpsLon  = 0;
 
-volatile bool hasVolt = false, hasVolt2 = false, hasCurr = false, hasCap = false;
-volatile bool hasAlt  = false, hasVario = false, hasTemp = false, hasTemp2 = false;
-volatile bool hasRpm  = false, hasGpsSpeed = false, hasGpsAlt = false, hasGpsCourse = false;
-volatile bool hasGpsLat = false, hasGpsLon = false;
+// Zeitstempel (millis) der letzten gültigen Aktualisierung pro Sensor
+volatile uint32_t lastVoltMs = 0, lastVolt2Ms = 0, lastCurrMs = 0, lastCapMs = 0;
+volatile uint32_t lastAltMs  = 0, lastVarioMs = 0, lastTempMs = 0, lastTemp2Ms = 0;
+volatile uint32_t lastRpmMs  = 0, lastGpsSpeedMs = 0, lastGpsAltMs = 0, lastGpsCourseMs = 0;
+volatile uint32_t lastGpsLatMs = 0, lastGpsLonMs = 0;
+volatile uint32_t lastExPacketMs = 0;
 
 volatile bool exStreamActive   = false;
 volatile bool targetMenuActive = false;
@@ -200,6 +204,14 @@ void resolveExSlotMapping(uint8_t id) {
     }
     s.target = (isSecond || volt1Used) ? TARGET_VOLT2 : TARGET_VOLT1;
   }
+
+  // Sonderfall: oXs_on_RP2040 Slot ID 2 ("Current" / V2) wird als 2. Batteriespannung (Volt) genutzt!
+  if (id == 2 && containsIgnoreCase(sName, "current")) {
+    s.scale  = 1.0f;
+    s.target = TARGET_VOLT2;
+    return;
+  }
+
   else if (strcasecmp(sUnit, "A") == 0 || strcasecmp(sUnit, "mA") == 0) {
     s.scale  = (strcasecmp(sUnit, "mA") == 0) ? 0.001f : 1.0f;
     s.target = TARGET_CURR;
@@ -246,34 +258,32 @@ void resolveExSlotMapping(uint8_t id) {
 }
 
 void applyTargetValue(X20Target target, float v, const char* unit) {
+  uint32_t now = millis();
   switch (target) {
-    case TARGET_VOLT1: sharedVoltage  = v; hasVolt  = true; break;
-    case TARGET_VOLT2: sharedVoltage2 = v; hasVolt2 = true; break;
-    case TARGET_CURR:  sharedCurrent  = v; hasCurr  = true; break;
-    case TARGET_CAP:   sharedCapacity = v; hasCap   = true; break;
+    case TARGET_VOLT1:  sharedVoltage   = v; lastVoltMs      = now; break;
+    case TARGET_VOLT2:  sharedVoltage2  = v; lastVolt2Ms     = now; break;
+    case TARGET_CURR:   sharedCurrent   = v; lastCurrMs      = now; break;
+    case TARGET_CAP:    sharedCapacity  = v; lastCapMs       = now; break;
     case TARGET_ALT:
-      // oXs int22 Sentinel-Wert (-209715 m ohne Baro) ausfiltern
-      if (v > -5000.0f && v < 25000.0f) { sharedAlt = v; hasAlt = true; }
+      if (v > -5000.0f && v < 25000.0f) { sharedAlt = v; lastAltMs = now; }
       break;
     case TARGET_VARIO:
-      // oXs int14 Sentinel-Wert (-81.92 m/s) ausfiltern
-      if (v > -80.0f && v < 80.0f) { sharedVario = v; hasVario = true; }
+      if (v > -80.0f && v < 80.0f) { sharedVario = v; lastVarioMs = now; }
       break;
-    case TARGET_GSPD:   sharedGpsSpeed  = v; hasGpsSpeed  = true; break;
+    case TARGET_GSPD:   sharedGpsSpeed  = v; lastGpsSpeedMs  = now; break;
     case TARGET_GALT:
-      if (v > -5000.0f && v < 25000.0f) { sharedGpsAlt = v; hasGpsAlt = true; }
+      if (v > -5000.0f && v < 25000.0f) { sharedGpsAlt = v; lastGpsAltMs = now; }
       break;
-    case TARGET_COURSE: sharedGpsCourse = v; hasGpsCourse = true; break;
+    case TARGET_COURSE: sharedGpsCourse = v; lastGpsCourseMs = now; break;
     case TARGET_RPM:
-      if (v >= 0.0f && v < 250000.0f) { sharedRpm = (int32_t)roundf(v); hasRpm = true; }
+      if (v >= 0.0f && v < 250000.0f) { sharedRpm = (int32_t)roundf(v); lastRpmMs = now; }
       break;
-    case TARGET_TEMP1:
-    case TARGET_TEMP2: {
+case TARGET_TEMP1:
+case TARGET_TEMP2: {
 float celsius = (unit && strstr(unit, "F") != nullptr) ? ((v - 32.0f) * 5.0f / 9.0f) : v;
-// oXs Sentinel-Wert (-8173 °C) ausfiltern
 if (celsius > -100.0f && celsius < 1000.0f) {
-if (target == TARGET_TEMP1) { sharedTemp  = (int32_t)roundf(celsius); hasTemp  = true; }
-else                        { sharedTemp2 = (int32_t)roundf(celsius); hasTemp2 = true; }
+if (target == TARGET_TEMP1) { sharedTemp  = (int32_t)roundf(celsius); lastTempMs  = now; }
+else                        { sharedTemp2 = (int32_t)roundf(celsius); lastTemp2Ms = now; }
 }
 break;
 }
@@ -287,19 +297,25 @@ if (s.dictKnown) {
 if (s.target != TARGET_NONE) applyTargetValue(s.target, s.value * s.scale, s.unit.data());
 return;
 }
-float v = s.value;
-switch (id) {
-case 1: sharedVoltage  = v;                   hasVolt     = true; break;
-case 2: sharedVoltage2 = v;                   hasVolt2    = true; break;
-case 3: sharedCurrent  = v;                   hasCurr     = true; break;
-case 4: sharedCapacity = v;                   hasCap      = true; break;
-case 5: if (v > -5000.0f && v < 25000.0f) { sharedAlt = v; hasAlt = true; } break;
-case 6: if (v > -80.0f && v < 80.0f) { sharedVario = v; hasVario = true; } break;
-case 7: if (v > -100.0f && v < 1000.0f) { sharedTemp = (int32_t)roundf(v); hasTemp = true; } break;
-case 8: sharedRpm      = (int32_t)roundf(v);  hasRpm      = true; break;
-case 9: sharedGpsSpeed = v / 1.852f;          hasGpsSpeed = true; break;
-}
-}
+  float v = s.value;
+  uint32_t now = millis();
+  switch (id) {
+    case 1:  sharedVoltage  = v; lastVoltMs  = now; break;
+    case 2:  sharedVoltage2 = v; lastVolt2Ms = now; break; // V2 -> 2. Batteriespannung (A3 in V)
+
+    case 3:  sharedCapacity = v;                   lastCapMs      = now; break; // oXs ID 3 = Consumption
+    case 4:  if (v > -5000.0f && v < 25000.0f) { sharedAlt = v; lastAltMs = now; } break;
+    case 5:  if (v > -80.0f && v < 80.0f) { sharedVario = v; lastVarioMs = now; } break;
+    case 7:  sharedGpsSpeed = v / 1.852f;          lastGpsSpeedMs = now; break;
+    case 8:  if (v > -5000.0f && v < 25000.0f) { sharedGpsAlt = v; lastGpsAltMs = now; } break;
+    case 11: sharedRpm      = (int32_t)roundf(v);  lastRpmMs      = now; break;
+    case 12: if (v > -100.0f && v < 1000.0f) { sharedTemp = (int32_t)roundf(v); lastTempMs = now; } break;
+    case 13:
+    case 14:
+    case 15: sharedVoltage2 = v;                  
+    lastVolt2Ms    = now; break; // oXs Volt 4 (Slot 13..15)
+  }
+ }
 void decodeJetiExGps(uint8_t b0, uint8_t b1, uint8_t b2, uint8_t b3) {
 uint32_t raw = (uint32_t)b0 | ((uint32_t)b1 << 8) | ((uint32_t)b2 << 16) | ((uint32_t)b3 << 24);
 bool isLon = (raw & 0x80000000UL) != 0;
@@ -311,9 +327,11 @@ uint32_t wholeMinutes = degMin % 100;
 uint32_t frskyVal = ((degrees * 60UL + wholeMinutes) * 10000UL + fracMin) & 0x3FFFFFFFUL;
 if (isNeg) frskyVal |= (1UL << 30);
 if (isLon) frskyVal |= (1UL << 31);
-if (isLon) { sharedGpsLon = frskyVal; hasGpsLon = true; }
-else       { sharedGpsLat = frskyVal; hasGpsLat = true; }
+uint32_t now = millis();
+if (isLon) { sharedGpsLon = frskyVal; lastGpsLonMs = now; }
+else       { sharedGpsLat = frskyVal; lastGpsLatMs = now; }
 }
+
 void parseJetiExFrame(std::array<uint8_t, EX_MAX_LEN>& frame, uint8_t totalLen) {
 if (totalLen < 10 || frame.at(0) != 0x7E) return;
 uint8_t b2       = frame.at(2);
@@ -323,6 +341,7 @@ uint8_t pktType  = (b2 >> 6) & 0x03;
 if (totalLen <= n) return;
 if (jeti_crc8(frame, n) != frame.at(n)) return;
 jeti_decrypt(frame, n);
+lastExPacketMs = millis();
 exStreamActive = true;
 uint8_t payloadLen = n - 8;
 uint8_t base = 8;
@@ -355,12 +374,28 @@ continue;
 uint8_t lastByte = frame.at(base + p + byteCount - 1);
 bool isNeg       = (lastByte & 0x80) != 0;
 uint8_t decShift = (lastByte >> 5) & 0x03;
-int32_t rawVal = 0;
-if (byteCount == 1)      rawVal = v0 & 0x1F;
-else if (byteCount == 2) rawVal = v0 | ((v1 & 0x1F) << 8);
-else if (byteCount == 3) rawVal = v0 | (v1 << 8) | ((v2 & 0x1F) << 16);
-else if (byteCount == 4) rawVal = v0 | (v1 << 8) | (v2 << 16) | ((v3 & 0x1F) << 24);
-if (isNeg) rawVal = -rawVal;
+
+      int32_t rawVal = 0;
+      if (byteCount == 1)      rawVal = v0 & 0x1F;
+      else if (byteCount == 2) rawVal = v0 | ((v1 & 0x1F) << 8);
+
+      else if (byteCount == 3) {
+        uint32_t u21 = (uint32_t)v0 | ((uint32_t)v1 << 8) | (((uint32_t)(v2 & 0x1F)) << 16);
+        if (isNeg) {
+          // Wenn u21 nahe 2^21 (2097152) liegt -> Zweierkomplement (oXs Rel. altit / Current)
+          if (u21 > 1048576UL) {
+            rawVal = (int32_t)(u21 | 0xFFE00000UL);
+          } else {
+            rawVal = -(int32_t)u21;
+          }
+        } else {
+          rawVal = (int32_t)u21;
+        }
+      }
+      else if (byteCount == 4) rawVal = v0 | (v1 << 8) | (v2 << 16) | ((v3 & 0x1F) << 24);
+      if (isNeg && byteCount != 3) rawVal = -rawVal;
+
+
 float div = 1.0f;
 for (uint8_t d = 0; d < decShift; d++) div *= 10.0f;
 exSlots.at(id).value = (float)rawVal / div;
@@ -503,6 +538,11 @@ pio_sm_init(pio, smTx, offsetTx, &cTx);
 pio_sm_set_enabled(pio, smRx, true);
 }
 void loop() {
+// Wenn länger als SENSOR_TIMEOUT_MS keine EX-Pakete kamen -> Dictionary für Modellwechsel zurücksetzen
+if (exStreamActive && (millis() - lastExPacketMs > SENSOR_TIMEOUT_MS)) {
+exStreamActive = false;
+exSlots.fill(ExSensorSlot{});
+}
 if (Serial.available()) {
 char cmd = Serial.read();
 switch (cmd) {
@@ -559,11 +599,25 @@ displayBuf.at(DISPLAY_LEN) = '\0';
 static uint32_t lastDbg = 0;
 if (Serial && Serial.availableForWrite() > 650 && (millis() - lastDbg > 1500)) {
 lastDbg = millis();
+
+          Serial.printf("EX=%d | RC=%d (%lu) | U1:%.2fV U2:%.2fV I:%.1fA Alt:%.1fm T1:%ldC\n",
+                        exStreamActive, multiRcActive, multiFrameCount,
+                        sharedVoltage, sharedVoltage2, sharedCurrent, sharedAlt, sharedTemp);
+
+
 Serial.printf("EX=%d | RC=%d (%lu) CH1:%u CH2:%u CH3:%u CH4:%u | U1:%.2fV I:%.1fA Cap:%.0fmAh\n",
 exStreamActive, multiRcActive, multiFrameCount,
 multiChannelsUs.at(0), multiChannelsUs.at(1), multiChannelsUs.at(2), multiChannelsUs.at(3),
 sharedVoltage, sharedCurrent, sharedCapacity);
 }
+          for (uint8_t s = 1; s < 16; s++) {
+            if (exSlots.at(s).valid || exSlots.at(s).dictKnown) {
+              Serial.printf("  -> ID %d: [%s] (%s) = %.2f (T:%d)\n",
+                            s, exSlots.at(s).name.data(), exSlots.at(s).unit.data(),
+                            exSlots.at(s).value, exSlots.at(s).target);
+            }
+          }
+
 if (!exStreamActive) {
 const char* dispPtr = displayBuf.data();
 processSmartNavigation(dispPtr);
@@ -571,10 +625,11 @@ if (strncmp(dispPtr, "B1", 2) == 0 && (strstr(dispPtr + 16, "Rpm") != nullptr ||
 std::array<float, MAX_VALUES> sensorValues{};
 uint8_t count = parseJetiboxValues(dispPtr, sensorValues);
 if (count >= 5) {
-sharedVoltage = sensorValues.at(0); hasVolt = true;
-sharedTemp    = (int32_t)sensorValues.at(1); hasTemp = true;
-sharedRpm     = (int32_t)sensorValues.at(2); hasRpm  = true;
-sharedAlt     = sensorValues.at(4); hasAlt  = true;
+uint32_t now = millis();
+sharedVoltage = sensorValues.at(0); lastVoltMs = now;
+sharedTemp    = (int32_t)sensorValues.at(1); lastTempMs = now;
+sharedRpm     = (int32_t)sensorValues.at(2); lastRpmMs  = now;
+sharedAlt     = sensorValues.at(4); lastAltMs  = now;
 }
 }
 }
@@ -722,21 +777,27 @@ sendMultiSportValue(0x00, APPID_RSSI, 99);
 }
 if (millis() - lastTelemTime >= 35) {
 lastTelemTime = millis();
+uint32_t now = millis();
 switch (sensorCycle) {
-case 0:  if (hasVolt)      sendMultiSportValue(0x02, APPID_VFAS,          (int32_t)(sharedVoltage * 100.0f));   break;
-case 1:  if (hasVolt2)     sendMultiSportValue(0x03, APPID_VFAS,          (int32_t)(sharedVoltage2 * 100.0f));  break;
-case 2:  if (hasCurr)      sendMultiSportValue(0x02, APPID_CURR,          (int32_t)(sharedCurrent * 10.0f));    break;
-case 3:  if (hasCap)       sendMultiSportValue(0x02, APPID_CAPACITY,      (int32_t)sharedCapacity);             break;
-case 4:  if (hasAlt)       sendMultiSportValue(0x00, APPID_ALT,           (int32_t)(sharedAlt * 100.0f));       break;
-case 5:  if (hasVario)     sendMultiSportValue(0x00, APPID_VSPD,          (int32_t)(sharedVario * 100.0f));     break;
-case 6:  if (hasTemp)      sendMultiSportValue(0x04, APPID_T1,            sharedTemp);                          break;
-case 7:  if (hasTemp2)     sendMultiSportValue(0x04, APPID_T2,            sharedTemp2);                         break;
-case 8:  if (hasRpm)       sendMultiSportValue(0x04, APPID_RPM,           sharedRpm);                           break;
-case 9:  if (hasGpsSpeed)  sendMultiSportValue(0x08, APPID_GSPD,          (int32_t)(sharedGpsSpeed * 1000.0f)); break;
-case 10: if (hasGpsAlt)    sendMultiSportValue(0x08, APPID_GALT,          (int32_t)(sharedGpsAlt * 100.0f));    break;
-case 11: if (hasGpsLat)    sendMultiSportValue(0x08, APPID_GPS_LONG_LATI, (int32_t)sharedGpsLat);               break;
-case 12: if (hasGpsLon)    sendMultiSportValue(0x08, APPID_GPS_LONG_LATI, (int32_t)sharedGpsLon);               break;
-case 13: if (hasGpsCourse) sendMultiSportValue(0x08, APPID_GPS_COURS,     (int32_t)(sharedGpsCourse * 100.0f)); break;
+case 0:  if (lastVoltMs && (now - lastVoltMs < SENSOR_TIMEOUT_MS))           sendMultiSportValue(0x02, APPID_VFAS,          (int32_t)(sharedVoltage * 100.0f));   break;
+case 1:  if (lastVolt2Ms && (now - lastVolt2Ms < SENSOR_TIMEOUT_MS))         sendMultiSportValue(0x03, APPID_VFAS,   
+         (int32_t)(sharedVoltage2 * 100.0f));  break;
+case 2:
+        if (lastCurrMs && (now - lastCurrMs < SENSOR_TIMEOUT_MS)) {
+          float cleanCurr = (sharedCurrent < 0.0f && sharedCurrent > -0.5f) ? 0.0f : sharedCurrent;
+          sendMultiSportValue(0x02, APPID_CURR, (int32_t)(cleanCurr * 10.0f));
+        } ;     break;
+//case 3:  if (lastCapMs && (now - lastCapMs < SENSOR_TIMEOUT_MS))             sendMultiSportValue(0x02, APPID_CAPACITY,      (int32_t)sharedCapacity);             break;
+case 4:  if (lastAltMs && (now - lastAltMs < SENSOR_TIMEOUT_MS))             sendMultiSportValue(0x00, APPID_ALT,           (int32_t)(sharedAlt * 100.0f));       break;
+case 5:  if (lastVarioMs && (now - lastVarioMs < SENSOR_TIMEOUT_MS))         sendMultiSportValue(0x00, APPID_VSPD,          (int32_t)(sharedVario * 100.0f));     break;
+case 6:  if (lastTempMs && (now - lastTempMs < SENSOR_TIMEOUT_MS))           sendMultiSportValue(0x04, APPID_T1,            sharedTemp);                          break;
+case 7:  if (lastTemp2Ms && (now - lastTemp2Ms < SENSOR_TIMEOUT_MS))         sendMultiSportValue(0x04, APPID_T2,            sharedTemp2);                         break;
+case 8:  if (lastRpmMs && (now - lastRpmMs < SENSOR_TIMEOUT_MS))             sendMultiSportValue(0x04, APPID_RPM,           sharedRpm);                           break;
+case 9:  if (lastGpsSpeedMs && (now - lastGpsSpeedMs < SENSOR_TIMEOUT_MS))   sendMultiSportValue(0x08, APPID_GSPD,          (int32_t)(sharedGpsSpeed * 1000.0f)); break;
+case 10: if (lastGpsAltMs && (now - lastGpsAltMs < SENSOR_TIMEOUT_MS))       sendMultiSportValue(0x08, APPID_GALT,          (int32_t)(sharedGpsAlt * 100.0f));    break;
+case 11: if (lastGpsLatMs && (now - lastGpsLatMs < SENSOR_TIMEOUT_MS))       sendMultiSportValue(0x08, APPID_GPS_LONG_LATI, (int32_t)sharedGpsLat);               break;
+case 12: if (lastGpsLonMs && (now - lastGpsLonMs < SENSOR_TIMEOUT_MS))       sendMultiSportValue(0x08, APPID_GPS_LONG_LATI, (int32_t)sharedGpsLon);               break;
+case 13: if (lastGpsCourseMs && (now - lastGpsCourseMs < SENSOR_TIMEOUT_MS)) sendMultiSportValue(0x08, APPID_GPS_COURS,     (int32_t)(sharedGpsCourse * 100.0f)); break;
 }
 sensorCycle = (sensorCycle + 1) % 14;
 }
